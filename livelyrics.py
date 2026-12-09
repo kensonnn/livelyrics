@@ -9,7 +9,7 @@ Controls
   Drag background ............ move window
   Drag right/bottom edge ..... resize (make it portrait, landscape, anything)
   Right click / ... button ... Settings, Quit
-  Up / Down .................. nudge lyric timing +/- 0.5 s
+  Up / Down .................. nudge timing +/- 0.5 s for this song only
   + / - (or Ctrl+wheel) ...... font size
   R .......................... re-listen right now
   S .......................... settings (speed, sync, opacities, size, layout)
@@ -42,6 +42,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 # --------------------------------------------------------------- tunables
 SHAZAM_RATE = 16000
 PERIODIC_WINDOW = 5.5      # seconds of audio used for routine checks
+SHAZAM_TIMEOUT = 7.0       # give up on one request after this long (the library waits minutes)
 MIN_NEW_AUDIO = 2.0        # after a suspected change, wait for this much new audio
 RETRY_EVERY = 1.0          # retry gap after a failed post-change attempt
 MAX_CUT_TRIES = 7   # beat-only intros may need several tries with longer audio
@@ -54,7 +55,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 2   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 4   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -179,6 +180,7 @@ class Mic:
         self.lock = threading.Lock()
         self.pending = None
         self.cool_until = 0.0
+        self.watch = False           # True around the expected end of the song: be more sensitive
         self.latency = 0.1
         self.stream = None
 
@@ -220,7 +222,7 @@ class Mic:
             a = np.mean([e[2] for e in ff[-3:]], axis=0)
             b = np.mean([e[2] for e in ff[-13:-3]], axis=0)
             fast = float(np.linalg.norm(a - b) / math.sqrt(len(a)))
-            if fast > FAST_CHANGE_THRESHOLD:
+            if fast > FAST_CHANGE_THRESHOLD * (0.6 if self.watch else 1.0):
                 self.pending = (now - 0.6, False, False)
                 self.cool_until = now + 8.0
                 log(f"sound trigger (fast jump {fast:.2f})")
@@ -245,14 +247,14 @@ class Mic:
                 else:
                     run = 0
             recovered = np.mean([e[1] for e in f[-3:]]) > 0.6 * old_rms
-            gap = best >= 3 and recovered
+            gap = best >= (2 if self.watch else 3) and recovered
             gap_end_t = best_end
 
         if gap:
             self.pending = (gap_end_t - 0.3, False, False)
             self.cool_until = now + 8.0
             log(f"sound trigger (silence gap, dist {dist:.2f})")
-        elif cfg["skip_assist"] and dist > SPEC_CHANGE_THRESHOLD:
+        elif cfg["skip_assist"] and dist > SPEC_CHANGE_THRESHOLD * (0.6 if self.watch else 1.0):
             self.pending = (now - 1.5, False, False)
             self.cool_until = now + 8.0
             log(f"sound trigger (spectral change {dist:.2f})")
@@ -342,11 +344,18 @@ async def identify(shazam, audio, sr):
     wav = to_wav(audio, sr)
     if not wav:
         return None
+    t_req = time.time()
     try:
-        res = await shazam.recognize(wav)
+        res = await asyncio.wait_for(shazam.recognize(wav), SHAZAM_TIMEOUT)
+    except asyncio.TimeoutError:
+        last_error["msg"] = f"Shazam did not answer within {SHAZAM_TIMEOUT:.0f}s"
+        log_throttled("sz_slow", last_error["msg"], 5)
+        return None
     except Exception as e:
         last_error["msg"] = f"{type(e).__name__}: {e}"
         return None
+    took = time.time() - t_req
+    log_throttled("sz_lat", f"Shazam answered in {took:.1f}s ({len(audio) / sr:.1f}s of audio sent)", 20)
     last_error["msg"] = None
     if not isinstance(res, dict):
         return None
@@ -396,6 +405,7 @@ async def listen_session(mic):
     ended_gen = -1          # song (gen) for which the "it should be over now" timer already fired
     stale_key = None        # a song we already rejected once as "that has finished already"
     near_end = ended = False
+    anchors = deque(maxlen=7)   # recent anchor estimates for the current song
 
     def holding():
         """True while we should keep trusting the song that is already on screen."""
@@ -423,6 +433,8 @@ async def listen_session(mic):
                 end_t = anchor + lines_[-1][0] + 20.0     # no length known: last lyric + outro
         near_end = end_t is not None and now >= end_t - END_LEAD
         ended = end_t is not None and now >= end_t + 1.0
+        watching = end_t is not None and end_t - 15.0 <= now <= end_t + 30.0
+        mic.watch = watching
         if near_end and ended_gen != gen_:
             ended_gen = gen_
             t_cut = max(end_t + 0.2, now - 12.0)          # only audio after the end counts
@@ -430,8 +442,12 @@ async def listen_session(mic):
             cand_key, cand_n = None, 0
             log(f"song timer fired for {state['title']!r} (duration {dur})")
             with state_lock:
-                state["hidden"] = True
-                state["status"] = END_MSG
+                state["status"] = END_MSG        # (the lyrics are only dimmed once the song is really over)
+
+        if ended and not manual:
+            with state_lock:
+                if state["key"] is not None and not state["hidden"] and state["status"] == END_MSG:
+                    state["hidden"] = True
 
         # --- change hints from the microphone (or the N / R keys)
         ch = mic.pop_change()
@@ -455,10 +471,12 @@ async def listen_session(mic):
                 continue
             audio, start = mic.get_since(t_cut, 12)   # sample grows with every retry
         else:
-            if confirm >= 2 and state["key"] is not None and not near_end:
+            if confirm >= 2 and state["key"] is not None and not near_end and not watching:
                 gap = max(cfg["interval"], STABLE_INTERVAL)
             elif near_end:
                 gap = 1.0
+            elif watching:
+                gap = min(cfg["interval"], 2.0)       # the song is about to end: look more often
             else:
                 gap = cfg["interval"]
             if now - last_try < gap:
@@ -481,7 +499,10 @@ async def listen_session(mic):
             with state_lock:
                 if not state["title"]:
                     state["status"] = NET_MSG
-            await asyncio.sleep(min(2.0 * fails, 20.0))
+            if last_error["msg"].startswith("Shazam did not answer"):
+                await asyncio.sleep(0.5)             # just a slow request: try again right away
+            else:
+                await asyncio.sleep(min(2.0 * fails, 20.0))
             last_try = time.time()
             continue
         if found is None and not last_error["msg"]:
@@ -549,10 +570,21 @@ async def listen_session(mic):
                 state["hidden"] = False
                 if state["status"] in (END_MSG, SKIP_MSG):
                     state["status"] = ""
-                if old_anchor is None or abs(new_anchor - old_anchor) > 1.0:
+                if old_anchor is None:
+                    anchors.clear()
+                    anchors.append(new_anchor)
                     state["anchor"] = new_anchor
                 else:
-                    state["anchor"] = old_anchor * 0.7 + new_anchor * 0.3
+                    med = float(np.median(anchors)) if anchors else old_anchor
+                    if abs(new_anchor - med) > 2.5 and anchors and abs(new_anchor - anchors[-1]) < 1.2:
+                        anchors.clear()              # two estimates agree on a new position: a seek / restart
+                        anchors.append(new_anchor)
+                        state["anchor"] = new_anchor
+                    elif abs(new_anchor - med) <= 2.5:
+                        anchors.append(new_anchor)
+                        state["anchor"] = float(np.median(anchors))
+                    else:
+                        anchors.append(new_anchor)   # lone outlier: remember it, don't move the lyrics
             continue
 
         # a different song was reported
@@ -571,7 +603,9 @@ async def listen_session(mic):
         end_same = 0
         cand_key, cand_n = None, 0
         last_ok = time.time()
-        log(f"now playing: {title!r} - {artist!r}")
+        anchors.clear()
+        anchors.append(new_anchor)
+        log(f"now playing: {title!r} - {artist!r}" + (f" ({time.time() - end_t:+.1f}s vs expected end of previous song)" if end_t else ""))
         with state_lock:
             state.update(status="Finding lyrics...", title=title, artist=artist,
                          lyrics=[], anchor=new_anchor, key=key, hidden=False,
@@ -1109,11 +1143,12 @@ class Overlay(QtWidgets.QWidget):
         self.show_toast(f"Font {v}")
 
     def nudge(self, secs):
-        val = round(max(-5.0, min(5.0, self.s["sync_delay"] + secs)), 1)
-        self.apply_setting("sync_delay", val)
-        self.show_toast(f"Timing {val:+.1f}s")
-        if self.settings_dlg is not None:
-            self.settings_dlg.refresh_from_settings()
+        """Up/Down keys: a quick fix for THIS song only. It resets by itself on the next song and
+        never touches the saved Sync delay slider in Settings."""
+        with state_lock:
+            val = round(max(-8.0, min(8.0, state["manual_offset"] + secs)), 1)
+            state["manual_offset"] = val
+        self.show_toast(f"This song {val:+.1f}s")
 
     def relisten(self):
         if self.mic:
@@ -1285,9 +1320,9 @@ class Overlay(QtWidgets.QWidget):
             if self.times_for[0] is not lines:
                 self.times_for = (lines, [t for t, _ in lines])
             if s["paused_at"] is not None:
-                pos = s["paused_at"] + self.s["sync_delay"]          # Spotify is paused
+                pos = s["paused_at"] + self.s["sync_delay"] + s["manual_offset"]   # Spotify is paused
             else:
-                pos = time.time() - s["anchor"] + self.s["sync_delay"]
+                pos = time.time() - s["anchor"] + self.s["sync_delay"] + s["manual_offset"]
             target = max(0, bisect_right(self.times_for[1], pos) - 1)
             if target != self.target:
                 self.target = target
@@ -1782,6 +1817,165 @@ def demo_state():
                  anchor=time.time() - 9, status="", key="demo")
 
 
+APP_ICON_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAArRUlEQVR42u19e5RlVXnn79vn3Efdqq7uquoHDahAgwiCNIIEY7BR"
+    "kxEIOKyJRULEWdGMK8bXUjOa0ZllQ+KbjLiM0TCuJI5LDdKjQyCDGh+kHZwogoBIE950g/S7Xl1Vt+69Z3/f/HFee++zz61bVV1F"
+    "d4diFXX73nvuOff89v7e3+8jLPFndFQCANi2jXT63Hl/OvtC0XIea76QRJ8tIpuIMCSs1wECQCACpI8BACLxL+K/8bMCSZ9D+jry"
+    "46X4fPxvIP0E8xyUnFPS86Wvi+dYgvG8ca7safN4+7PE+Cw4j8V6Hp7vJQDRfjDGBfK4InqAiX5S0cE9O7ZdtCu/8TcHAIBtV+ml"
+    "4EeLPnKrKFwLAcW39dz3TZyqVP0yze03EHAeqcoaUiFENER3AIkg3OkB+PQmOTdezAUBAOy5yfnCKd58C77seeoKnPkX9nUZn9sL"
+    "8P6F5wCfPCZSABRIBQAIwhGE2xMiuEchuDVC+/bHt13yWPJ+wlYQriNeoQUgNDoKle74c99/6HVE4dtEoiuD6kBNdASOZiG6IwIw"
+    "CRMgJNn5FgC8uetEEtDTm8glN7e4s3M8zUVVXBJkAibm62J+f8+Ox9J2vPu8iCSvCQgCYQUKSQVVkArB7emWEN1CHH3pkW9e9oNM"
+    "Imwb5VTOLc8CGL05SEXOee+buYAV/Rmp4PWkKtCtKQjrCCREApWCbYnw+YAX80ZIiQqw39dd3MKzo+FRE8aioO6LpXzHY+nAlx4v"
+    "8aIQsICFSIUq7Eskg/4udOcjj95yxV0uRod1AWzZeke4/brXRBe8+5HBqHr8RyHqnRRWVTQ3yYAIxXKLUpAOD/DsfS0DXnoA37fj"
+    "SxYEPPudPGJbCgvFUTMFSbQU4H22jYiwMAGkKn1KdIcF+q8wO/HfHvvOm6ewZWuI7ddFh20BpOCf896Dr1JB398Elb7To+a4CJgJ"
+    "FJi62gt8BvR8wHMi/cQLunUDfQuiVMc6wIoffFt2OpK07HMJxoJEqao4PMB7jmfRIFGquoq403yYo9YfPnHbG3+8ZcvWcHsPi4Dm"
+    "1fc3Q227ivQ57514pwpqnyVCqNszERGFNvDIQLRumHC2awRcouPnAb5gI7iLAh5PASX/LoJsC4Qi8OaOJ+ezpbBgHGmyXMCLWIap"
+    "iEQqrIUQjkR33vv4rb/zV6OjNwfbtl3FxS/V0wLIwd/83rFPB7WhD+i5cRHWQkop780vrs5MT4qwB/jkea+e50Ttuc+7x8N/7oIr"
+    "WLIIJJPzReytB7mNQJawKbqb+XUtN/DO8cIMIlKVBkXt6eufvO2qD863CMoWAG3ZKsH26yja/J6x/x42ht7fmR2LCBwARPaNT1wy"
+    "V0+6KqEX4IWzY/Ldzl7JUNxZYu9YVyWI7/uLf9MXHpHjFTg3zxT1KHcTlw1463gWAXRYXRXquanPPPF/fu9Ptmy5I9y+/TXatwjI"
+    "r/MljME/8OmwMfKBTnOsQ8IhAPL68YbYF0ds56szEfXJ7nYXRL7jPYCniyk91rUt0EXvS5l4tiWASImUFMt5LRxP7o6nshjE8gEv"
+    "xedFgCisDlSi5sT1T377mg8mi6BgEwR+g+/kaPN79r4j7Fv7sc7ceIeEQzEsfL8Rlop9Th6xZegVgWdDWjgLw1gUsX3AiSTg7HkC"
+    "gyDJijQ+D/bnE9j4rOLrprTy/YpHeqHwfgMsZ8FJiQpYJuAz9U0iinU7UtWBi9accun++75/5U+xZWuIndu5VAKMjkqwbRvps9+9"
+    "58KwMnCn6DaEOyoV+0VrmA1fW4qegHVzHfBd4B39n32OpEB2sfx9Xoc3ZAtPAMdV9mSrffLZC0WNQo69IOSAshLAizjxDxZAMVEA"
+    "rZu/sfM7b/mJGycg0+jDVtCZ+/c1qpXwPlLVTdyZYZBSfj3rGF6ZtW9cpLFj4SwE767PgM+fI8+OM31t8izMslh/HuQTeMx/r4Zw"
+    "taSYBoAdEHBiSOJaiysIvGWIM4VVxbrz+MxAbfP+Mx+cxXXXZhen8t0PheuIw0A+EdRWb9KdmQhEKgbIFpde4IznhXPxnR0vDIiG"
+    "MINFxyCz85owhHUu4rNz279k/JqqwhT7ZKkFz/HZ9aX2R6JqpHjN8bVpWxVx+lhnx7N5vRJ7QeaiFng2hHHvxJGQmd0kZmDM9YjY"
+    "cJG56C2RKI6akar0bWpMHfoErruOMbpNWcs7cRX02e/c9/KgUrlbdIchrAChgmVtieF8l4sp8gtiP9/t9hdxdzx7d7xPxJMj+iW3"
+    "UD2SClYAydylVvjdY+gVwgZEReMwlQRJUIgsiSKGmym5nFiuHe8/XiBgUoHSHJ2/67tv/XmqCkIA2HbmaCIO+HqlqhR1miAiKgJf"
+    "dPnECuaYXgEbCyJd5WysUrYCQATuDnwq7gmZ2BdD9JLPDzdEMBEKaWPTqXOt+aKoT91B4yg2NIShDgoOxUqI+u7HE4RBVCMlresB"
+    "vA5nPhhfcWb4vePZV4e1ge3cmdEQCaRUT3l0vGvwWfrdBN+07A0DTxwr3szhFx7be5OoaM0J3DAzjLiEHboVEcsoFBF/2EDyZegP"
+    "pySfQfnrZO74wrVhJYB3U+mawlqAaHbLU997+48wenMQppeiIO8hCkSYBVQW+2ZP5I2tBSEl1n6qO10VkAPMXuDJvO3k7thEJGeL"
+    "gOz3poAkYlm8Tr7fKidnN6dnJSdVJNItzwB7x1vnpJUDPj+vEEhY8B4AP8ru4zl/tPskVOhhEa4kgRbyJzPKonri0e2chILN3Z6r"
+    "BjIXCKUqIC2IMIAne6ORtRhMCS2FyJxYhmsehhYzv8B25DGXELYHRxTbfVHElnegFIHci+weU/ZkJZcZ+Pz4VAB1qMOn79z+x0/F"
+    "0b2A3xDUhqrR7MGICGGh9Aqe1GwW2YMNsKPzRdhxB1NDL1ETlLt6SXFRtsvS+2r+peTGZ/ecHEdNHL2cCgiRXIUbwUuo1FQwLDoh"
+    "sAiYBZFmaC1otTX6aiFGVleTexKfpNnSaLW1sQioWGSSqOHUNRRvfGAZgc9deBKRSFX6qyzTbwDwl2H8sr4Sup0YC+iS5HHDvLAs"
+    "+Nzid40+NiJvCfAw9b8YhpwBavKXKAUf2f/IkAC2zE9vu+S1MUKZSsl2OguYY3A7mhFFjE5HI9KxO6eIUA0VGvUQI2traNRDXHnx"
+    "Sbj6kk1gju9PEBCuvfHn+Nrtj2NosAatzQCQKwxc4N1ilGUF3gisCYEjCPOVAD4XnvNHu05gwfncmQGBlQiVRNZcQ8/1PQ1R7+z4"
+    "gmqAGcQRww7IdXi620ml+KagU7Yg4qfJWSxG0EUEmhlaM9qRoBNpaB3/myAIFdBXUxgarGNoVRXHjfRh40gfjl/bwAuO68dxIw2s"
+    "G6pjZHUNfbXQmyqoVVQc10i/vxFXi9WbYaJknoM4qmoFgM/tAMV6DgQ+/8TXfvGEUIgvVGHfKu40ORaI7MmisaFD2QoF5xa/WAEU"
+    "sV43gjbuzicxxHvi5hGgki1PCfCKCKQo/ps8n1r3mgGtE3HNsegGBKEiVCuEwYEqhldVMLK6ig1DNZywtg8nrOvDccN1bBiOAR5o"
+    "VLpXRiSGYqqCtBYEAYHNYBYkAZi6hJvdHY+VAT4/nsCaoSqrlG5dGDLogoACCFjIVJJmEsc1/MyonxXRYlsFJDueTDVBhgFo6naK"
+    "by4ZoCMBnQBEAug2g5MAGxCL4GqoMNAIsbo/xMhgFRuHazhuuIaNI3Ucv7aO9UM1jAxWsXqggkB1r39JRbsgVzmW1DGsjVwK2e4u"
+    "ElvbDi+TU32cZg3diNOyAp97OyKiSIFFLggh+mywTqQSO8CjuOPTVz26P3P1XPFv7P5YHHJmzWc32ryphBj4ZCEEgcJIfxVr11Sx"
+    "fqiG44brOGFdHRtH6li/pob1Q1Ws7q+gXlXz7mLOEDbtjETKqMUUSRuSzvL7fUljFFxAv42wTMAbqXkRDYGcHZLgVHAbcegXXWrr"
+    "jOCJE8rNbwAXon3k6H2R3M3LFwFlwIMoc60CRWhFghdtbODLHzoXA31hdywQJ8AsT90AmAgIaPGtEKVndWwjy01Jbr6QWbDtE/VY"
+    "fuDzAh4FjkCQU0NAhpmj+YFnX/VOMdBjBohS8CXL4adGmhPMgcTAE2KjL9H58UIAwkBl4DMXq3ZTe4ASybGyP4m3Y9U75gagHSaG"
+    "lQ8QlKeLlwV4M3bDGiIyHAp4OM7KCfnj1WzkAMyYgJnLN7NjhlcAJ8mTduOQ5KKe8t0ZP6bM4COlQIqRpCUWL6aXFX+7uCSHjjyG"
+    "n5N4IuliHC4H8JkNQIAGRIbDcuBhfzFDGgi7bp5bq288D3YsfruiLt3ByrH2KbX6lUr+vVL72ezDMGpBSxdfYtRm8Q1nxxvflU1r"
+    "IJES5iJYAeDd8D6FvhLjQvJHONdlTmlWXgbmD/rYYTc7e2fuflsaxOJfJWpBHWb0CyCnQcHUvTTczO6fQiUV0YaoN+sNCR4D0OMO"
+    "Lhfwnta50N657knYyZiJ5wtzMeLnpoQpr9zJLG8jgJP9W5nWP2XPLWb7l4NM1oJzfyLNGJ9qY+/YLPYcnMXTew7hmb2H8MCjB/DK"
+    "lx2H913z8iTOYGJtbgozUeRWFcOIUMZRBbvSCisGfHp8KJabB0/NnacqtwC8u0ByGyEt3LQDPnkcNzP4TBtApTZArgp6Bdn1Knwg"
+    "tyPGxKEO9k20sPtgE3sONrFrzwye2TeNPQdmsH98FpOH5tCca6PTiaAgmJicxYs2DngSfm6cxOkXECo8toCn+ZpJlgf49Piw/CRs"
+    "lXPbdX+cewVG/J9gBIJS3UhuijdvsclEPlJXLcmsmRKApFQFmNLE/Wl1GBPTEfZPtrFnrIU9Yy08s38Ozx5sYt/4HMam2pieaWOu"
+    "3UEUaQhrKDAUMRQEtWqAWliFcJA06EaoVQKvEUhWHYQRCs4MvUTzp5vAzDFLvgi6uYOHG3hLBRTeVFIBJK5ed5M8XkkAYxFQ9pdg"
+    "B4DMJywVQOX9K3Ntxvh0hH0Tbewei3/3jLWwe6yFA5MdTM50MNPUaEcammNjVCkgIEFAgnotQL0ah3OZNVhr6CgCaw3WcdRRc7xw"
+    "NUtJ74DdskaFdnHKtTwbqUufV1BaPXz4gU/fF1qi3pP8KVj3nuJDEbc4M3lMjigjMcKqRhIvBRtGrN8NECU/mgWBIvz4wUl8etvT"
+    "0AxMNyN0onj3KQICBYSKECigXlPoq6m8ElkkBps5C/3GqV/HWDMu0lqk/iCy08FE3qJjt+xYPHrfrh5ePuDTzRqKQ7SQu39mnh/F"
+    "BglxjT+3oSOP+llBG+TZPTOXn6d84/+gTDuheOcPNTV2j7WxdrCCvppCf11ZN49FsgROVrDC6b8TpUMUR+hg5B6sRUdZwRHNa3E6"
+    "nAVuR6kUawX8lUlYEeDTY0Jfj714kj92CTN7EkR2ZjD3+dPgDzxdFuLk9ou7jqwUjNHSpAi1CmWVOlrKe/3SBSapG2akjNNzZq0v"
+    "hFxFWTUI5eiTEwchqymFbFFPSW2C2IujSDaxvMCnnxX6TyJ+UgYpNnK6ZeFWvj8J/6ZeEIlZyuW5yeSRBqWMJ56+P7dg1BW1hRZv"
+    "015LjE/Tk4BltoC6hILtvkX3OqmkQrhsx2N5gPcsgrDYv8bOYzMAJAVRL57GDDe4RGWdNuTG9FGoAezexF4En6zqbbH4PihZhZZ7"
+    "biyKTEAQck/FXpslGah0sYs/+mt4AlbhkpUZNAGiZQc+Pb8TByjb8bArd8UgdPC2f3PWEEGZCqBMXJIb8iTx7twuvAYlS8pXZ2e0"
+    "aRWaNwvquaR62O3/9z1vl6Bby96oNRRPjaCvkHU5gPfFF0Jf7b+UqACr+bPQbSuZOCT3wigvrRWzroZ8IMsCWCzE6hsQT/Wt2a8n"
+    "XoTFyM1JkUquK/g2/Yz4GmkS40JKOQM8FHSelvbDAryHT9EfB3D9eJPGxRLz7DR6OCqCxGqhymNCYtTfw2jx9rNtoFvvfuFeSvkO"
+    "NT6LCrVy9sPepZArCX3uHGwVUKgNlVLuouUCPlWPYZFqjR1SB9hULWWt4L7OHhF7x5HHuhXJtF5BdJsh6FJD0PO6cyNIigajeBlE"
+    "xFgYJZ5QqQvH9iIQPzudbR+IUT9ormZaduAzFVCMA4if2AC25S9eFWAbimmJNJHfX0ZZvaHpRpbsfhGXboU8IJmWNttso57vbJJR"
+    "eRthfNciKKGu8SQtsk4iLK+O7wH49H2htwi0cGFcQtzIBb7e7Pi0+LOYC8kCM3EWjezWc0l3rKfMyluMYQevvEabuDfPTd6UGLNu"
+    "B5RXLZjdR9zjjkehILQb6eRyAG+FgotvYksFFEidpBt/j2s72ClwckieJSOLIIfuhRyGEdcwFLtqGWXcfy6ppHnNnBFV2P35aY2D"
+    "2TLG3oUo4gbOnPY0Ic+ipd7jAMsEfCrtHBXQrf3bFyRCMT6QWb9snTNrzxaVnIOM9jHKPIv0MRk2hnSTAGJQ0Fk2lqH3C7wFeV4g"
+    "b08XKBIwCRSll5dWP3HpQszqASyOoGIdgt0tJF28AjFqCZYPeCcUXELVWkLTWmDsQjmNGxmhTiLKGjBjAAASSlQJxb2rzBCi7PUy"
+    "3SsF0V0kaiveoLxZVUSgEhc1YkarE6HT7iCKIrCOAGEExFAkCLJ4hszrBYhDCVMgGnKNQ5IV3fHFUHC3LmC3z16ckjAPs1ch5uzW"
+    "5YOhWEEo2e0W4ImRxJT2sBg8BP56fJN91BcHgOQ7NF00qXSZaXbQbkforytsHK5jeHAV6hUFYY2DE7PYvX8K+w4eQrvVQbvdgVLd"
+    "pJC7aXwaSezMhrcZpEtl0FKBLysJK0aJTFZPT5KopEXcWhTkhh3JKIBhgFWsJgQQjrNygiQ7lywESQxG7uIJQMQo0fJYYBZpJSMg"
+    "YLbVQaejsfnUNXjdeRtw/hkjOH5tA/WqXfAxPjWHR3eN45/vegpfufVeTE23/DaAcNGwhCfkS2WivozjcPmAz+IA5SVhPq+AvW6T"
+    "11dOqmOEJEmnpnFvynY6J7aeygCnpP40CRarVNj4JUBMKsXwN+EVbYBAAVPTLZy0sR/vuPI0vHrzer9aSWoHhwbruOCsjbjgrI34"
+    "gytfhiefGc84Aey6QIP1rMAc7ov8JcBT2Y5H6SSUwwV815Kw3LhDKYGzlEXrnNfShk8paBROPAICgaFAUOBYRCb6Pw40poaYpw6H"
+    "EyuexUk0S4G5VBEwOd3Gr505jI+97RysalSyYhC7e4gc6R4vnvXD/Vg/3J91JPskTM6NXAzq5RRDZHk5Zppy2Xf8fKFgL5ctMP8A"
+    "B88Np9QTMK1fFrAiBFBxnZ8I2u0OWOIUkQoChGGAaiVEtRpCBfHikDIJwJy5Z5aN7ohVIsFsM8JpJ/TjU28/F321IOvu7dYqli8I"
+    "ShaCrzcgEWXzxQGMmUV2jqSE6n6ZgZ8nDlCkgxMrB+CLHPrSxXaiJFDxDZ+ba6PVZvQ3qtgw0o8Na/sxtLoORQrTcxEOTrZxYLKN"
+    "6dk2hJTNy2NFijWEg4I4drtsSASR1njf777EAn8hP3l9olmelpSVodwAlEIYHMVaQMEKA59HHUtKwuZj5eZ5m0nSkvD09SAgRFpj"
+    "8tAcztg0giu2bMLF55+IU05cg9UDVevGzjQj7No7jZ8+uB+33rkLUzNzWWtYfveSQk7WMTGlJ0skiXhvtiKcsrGBzacNZ8weS/1J"
+    "y9croTLsEF9msiwq6LaGrSzwpaHg7hXCvlyBeL68UQ6egN+c62CgUcGH3vUqXH3ZS9Co24QMbBhf/X0hzjhpDc44aQ2uuWQTfvbQ"
+    "AWjNCENl9FgKRMfl3OyzASQnmWq3O9g4XEegYu4fwtIXwFyrg/sf+hV+tWcCYajA2uBK9Oh+8oUGnHjBSgJfUAF+ujT27n5xjUMp"
+    "48CJja/mXBvHjTTwPz92Gc7cNJIxbJDDAOKycYjEncGvPGu91wZgHUF0EBuK5KFmS3IRJBpTM60lzsnLxb4iwqNP7cclb/lrDPRV"
+    "MdBXhda66+4XbwGpj0p+ZYBPH4dWBbDPH3WrgiFdMofFX60FtUqAL3/sUpy5aQSdKN7J3cRw1j1Eec+/a3zF5d0RmAPYToL9BbUA"
+    "1QB46IkD2HNwFhuG+8Aii+43FBZQqHDn3U9AhFGtKLQjXUTaSICRN0RRNs5uZYBPFbgSh+GzO4lxkt4txOndlGn8PqUIE4fm8I7f"
+    "24yXblqLTqRRCdWCdiGhaHkzS9y4oTW01mDdAesokQg6fswRtNbQugOCxuTULG785i9ARFk/wIJ3v2aEYYAD4zO48et3olGvINLa"
+    "YAmBzUFYkl0s3lNxCLkd3iW3T8NswvESc0rx+BJi6bBn2nJnSoeUegS5/RBpwWB/BVds2QQWQaAUDsePUoR6TUFHHYgOCs2acGhg"
+    "tTAG+hS+8Z2HcMoJq/Dm335pBmiR6BFe7iAWQRgoNOc6+E//5WvY9ewYVg/UkwXg7mqxagwLgSHycwQu+47vFgouJzH2D2giTypW"
+    "LN8baHc01g/VcdzafigiyGEAn4jw4OMH8eBjB6DA0FEHLJgnBBwD2FcjfPTGO7F73xTedfX5mSEqVjjZbv4OAhW3qoPw4KO78f6P"
+    "fgs/ufdJDK2qo6MjJ35mVP+6TCAlZBHPFfDp8aGt48vYq0tax9ypIZYOjLNos3MdzDQ7GGhUCwM4FvMTRRrv+uT38ez+aQz219Dp"
+    "dGxySWcnitjta40a4Qs33YXv/79H8abfPhu/9eubcPz6wVKbhEVw/45f4eu33o1v3HY3ZpotrFlVRyfStg4Xz2xilznc2f3PJfCS"
+    "l4T1SFteEvoVwNMaFq/qSqiw9+AM7npgN97wmlNjkRuoRVrfsSG444kD2L1vEgN9FXQ67ayZw6sCLMp6ycLGqxshnnz6ID782e/i"
+    "hi83cNZp63D6SevwguNWY1V/FQLBnv2H8NjOffjlvz6LBx/djZnZFgb7a+jvqyKKIkc7iifFSyVj6tx09QoCb01US+y5Tf/+WzI/"
+    "QSE7swDNphH2pIQ5i7/PzrXx0lNH8O2/vgqVUIEF8/L1+XahsCAIFN76kdvwzz/bicH+Wiy2Lf4+D/OmVX4myWSPhLMAgla7g2az"
+    "hXYnMnILDOa4vL0SKtRrIRTFgSxhw18v7H5n6pDV9GGM0PZOMltZ4NP3BcOnX3Xt/LTlyNlCHbuApGwmb/yFahWFJ5+ZwNO7J3H5"
+    "xaclN5KNpEp34ONu4FgPf+JL/xc33f4ABvsTvzsb9SLZSJd07EwKJnP+77QNHDr+q3UEgqBaUeirBkm7eIh6LUCjFqJWDRAGBGGB"
+    "Zp2ziVupcqP6yOvyGTu+LPL3HABvxwHmaUeej8vW7xXklCtDg3Xc9O0dmJyewyff91q88PjVlmvlIfjOOYICwoHxWXz8xu34+28/"
+    "EBtfnXbWuycug4xHkuXlZsZjNsrCmK3HMGnkrXIy2GSLli6nkkJPQ/cLyplAVhj49Hg65YqbZb5gQWFOkGfeXrGW3vZlg4AwOdXE"
+    "yFAf3nzFWXjj68/EGZvWdZUATz4zjtvueAhfueVePL1nEkOr+zJr3e42dvsPnYkgYqsmERP8kufFnR8gnrJyW/GkVLviCwGSXS/4"
+    "XAOfpetPufwb0vuOZ2vsir8O0BkeYS4CBbQjjUPTc1g9UMNLT1uHs05bh5NPHMK64X4AgvHJJnY+O4Edj+3FLx/di7GJWQw0qqjX"
+    "Qui0gsTp1KVCJYArXu2yLVMiFIxEo7TLGiKRESw64t1kgin0JzjjYkqyfs8F8FmH1CmX3ySFDyllr3YkgTkzEL7oV7FekBDTtOiI"
+    "0Zxrxe6U2Uae1BJUKwqNeiUxHCVJ4hTbtLOiU3dQY2HHOgu0DHiz2FTMsnI3eZPaeOKj/DBo4tLj6QgC3qoKZiyMr76kCCR1K1C0"
+    "B8RZRDqKH/f3VWMiEMrBSbuH0+BNJ4oKU9vM3lt2mjwLQ6SlZJKpKREK6gJGyBZWu1dxKil5+wGsqqoC0+pzD7wTB1goX32JjWA2"
+    "XrrpTU9MQbNAm9M/fV1JzggZESmZ8O0mVxzwStSB3RnkAd4B3xo/5XYkucSP842NXWngPcf7KWLmpS2X3iUG7ASRlLQ9UQmlqdW6"
+    "LT4GEF9vXfHGFbp4LFtmfuD9kz08Vj2Rhwq+S8j3OQK+EApeOF99cbeK06/n5gukdDpGOknFU1ziHRDtmcDVlXXbNOr8RawivnC2"
+    "Z0f78vkWFSyXMH4dWcBbVcGLH1Qg/jJmzyIQN6IoxYbNrJuosGsclWDWGnpL2TzZOee6pFTaoTg0wzvkCZ58Pqy5gEcc8CIFNzkU"
+    "WeqECj8A4rRskRVJhKcTBl0+t1gzZ80KnJcKxZZwUlIKX5yW4iOPkKI7ByqhejtcwItnQS8W+HlKwhbOVy8ltYQoECGTA17XfgMx"
+    "uoBFSnvnXPdPPB023WvuyoAv7myvH08utQ5627ErvuO7lYQteUJFSSg47YFwdjV5dHuRraXspjrnZpTfYO8N9EiGeXe8f0EhbXYt"
+    "jIM98oG3qoKXPqjAS0WWKWwRH0ePqcdLvAYU7QQqLDz0wKgBv53gnZGEknk+9gTOvC28bMzOkQ18+gmhHOYJFURgEVEsKR+KeAg7"
+    "xLGSfcRJuZ1gckVyWeTNYy/4O27gBHLEKdsST87eonxOR94wWJR33MsRCrx4QsGFkrAl8tVLq0OqEmjUK+GMgImEiqQHXm/CGPHu"
+    "rVNkx9vosY7RuwD8jBzi+u6OPZGeZW6u0+hoUdUwjVwfecbdfMCXxAEWP6gAEIk06MKXbbzzT95y4R0vOmFoJmIuqbPSAAJA6SK1"
+    "z5J+DuuHeT8+DJU88PAzqz/1+Vsv/eW//mpzGEBEhI6WHe9iSi/6zS9KtzjAvLTlidhvR1C/eeELv/fVv3jj1wD0x2NoD0sd6JH2"
+    "QwAiAJ3Xjv752+/5xa7zaxWwZOrgCAbe085XGgdYAF+9aA21uhFMfeHaK74DYLDV6gRhqI5F8AEAzVZUGWjU6FMf/v3bLv+Pn36Z"
+    "1rpKRxnw87SG9c5XTzHLC60bbuweHKjNtjqdeq1WYRzDPwONQGutq684d9P4msHa+P4D0xuCIK0OODqAX1BJWFcSYxEiEKZn5lbF"
+    "iv3Y/9FaUxAEPDY2XW022w0/+SSOQOCLLrJHBSxsUAFDKFAsew82j//8V//lpe+65pV3Tc+2hirBsasCOpppoBGM//kNN182MTW3"
+    "qlaJXd8jd8eXM5GFpSdZAG15wgUgN/ztnW8aaFTaf/Afzt9hDMqUY8wARA1QH//sNy/62rfuvLISSJLNPrqAz2IgL7j4BjkcfPWU"
+    "dOKKCE46YfUjw6sbY8ysyM2lwyV9csK5QEnBRbeaek57nM2Ikb9RBF1mC4D95+D8+pUi3rNvfMOuX42dHKiEVFKOPuAdgoilDioQ"
+    "sAAKIkKgJ56eePFjOyfmMS4XUn3US+sa5jnW1/4uJW3xvnR1/rwioBLG/j/L0Ql8eu7wcE6oSAMiFQWGMppJllCwUFbN2kuErVs+"
+    "fmHl2UWJwQJ1dALvxAF8oeCl0ZYDQlCFIQnGcB4xB/XAyK9Qeu78sf94tyS49+PF+Sz3/GJ9ljnZyz6eyOH6J7LKwuzJYJJNK8sa"
+    "MlB2PAyqfGPKhhAE2qDMWxrw+dAohyhy0cAnX0JYI2rNGQ2jLq9AF3HbRVTPd2x5F3OxsaN4Xd0qi8oqo1EyaaVczVgUeuZ3Ki2y"
+    "te2aoNYHFYQQ1gUyrIUCn5eFH6ZBBUQE3WkhqNZx3LkXoja4xrD17N5BclOxpcyKxbo88tXalRp1bhk34DdKUUIzW3hnfnwPx7jV"
+    "yuRNQ6MLzW1Ksi1oT49j370/QmtyL8JaI+53BBYNfLr4upaE9cxeTQTdbqFvZD1efOU16F+/bpkcsKPEUZTiSDxZwtdKP+7k33oT"
+    "Hvi76zD26D0I642MoHIxwHctCVswbbkwSBFOueQq9G9Yh860Bui5QuzYjD8JC2rDIzjzzR/BTz/5ZnC7iZi+XBYFvLckbDF89UQE"
+    "3Wph1YknY+D4ExDNMCj4NxERXlnBooDOjEb/hrUYeckF2H3X7ag0Bm1CqQUAX4wDLHpQQUzZqirVpG2LnkdruRYBxfc+qDdiPgSY"
+    "01IWBnxeErbECRUiAAUhZvY9g87MHMJ6DRxpEKnnEetJIUkPZkU8UIMUoFvA5BO/gAqrSWHN4oC3J4aURcd6ZK9WQYD25Bh2bb8N"
+    "p10xChUGXor/Ize6f+RfAFGAoAY8/L/+DlNPP4RKYxVE60UD740DLJavXgQIanXsvfdOdKansPEVF6HSv6aHxS2974OemR2lt7eQ"
+    "9Hri3s8o4hletZRrRDaCL2pO4pk7/wG7f3Ibwnp/Av7igTeHRqUztZfMV68qVRx8+F6MPXIfVKW64Fbl7lNL0GPYVA5fYGvesKuf"
+    "H7nXm9+Nx99ti+N2Cxy1EfYNGCyuiz93+iAUyBhAIwnnOi2Vtjys1eMvxtylS2j+mytdQOveaTvPzRXf6Nj5mkh6yD9Ys5V6zH/0"
+    "FA1NspCVKoJqLQ4A9VDvPx/wccBZxkKwjJGiETlMfPWZWxIP4TVauI0vSPnOy+YJwp3c7XL/ODfeGEeTXbfJ2EHmUGrjeMpuCPkX"
+    "pUcFwgG3bLpX2RBolHADFdSg77jcRov5kZYEvGNa8lgIRI+BaqdBCwtJsNRhRBQX8CtmSdMb6La4yPnc5d2Zxo4ixE0sLOpIys4t"
+    "1aqfH/g0codABI+FIvIAAZdac3kWT1surUhUNQD66sEM0qYJKfby+VOnZTeIS4oa09RseT+Dr+eRIJibazfakahqhey6/mMaeMe1"
+    "BD0QAnKXcIQk37gU9mrRGvTr55185wfffukdJ79g7UwUcZoYRlZwowDwcvuIPE9UTckvH3pq9cc/8/eX/nLHzs2V0F4ExzLwWXNb"
+    "PJLtLjrxwg+fEHX0QyBaBdESt+ItjMSYAG53RP27V5/xvZu++I6joTGEkDR3vPry97/95/c+en61qpgTdXDsAm8YgMKHEOAMAoDj"
+    "zvvPPyRVfw1HcxqEYCEkxgQRzUL9/dWp+/7pY9etGezrHA2NIc1WpAYatbmf3fPQukve+KH/GrGu0rENfHqMJgoDFn1Hc+K+14ZJ"
+    "DOAWInqNwQTdO5ctIJEWWj+yaveawb7ZVuvoaAzJmjvOO2N8zerG+L79kxvCkOLmjmMSeNu9UMAtSY4Jgii6laPZNoDAGO/d22gS"
+    "ESISzEzPHlWNIXlzx1S1OdtqEBmUsQatbPG7i2deMHtGwhTH72TzFcRhWisdF+Mf0L008CkQ0e1Q5FYAEmB0NJj54d+OD2z4tc0U"
+    "1M6A7miB0eg4f7ElBQSZmm4N1uvhzle94vTHp6dbDREhrfkI+I1Ia134bXU6qlqpjP/ptTde/C937Xh5JaS4uePY2/Gu+FcA/8P0"
+    "5P3/AxgNwswq0vI5UdHvSD6rq+cq2/T2/MUX/vFNqxr19luvvvhIbgzJmjs+ev1XLvrqTd+7MgghnM2uPxaBN6x/CCnw55ycxVYF"
+    "XMfrznn3D5SqvVZSY3AB5dVE8SxAQHDyC9Y+MjI8MKYjVvYX4fmZPYz3McPD+eMSxBaLJ4uDLsxGkaS5Y+/Yhqee2XdyQKkiPJaB"
+    "t4y/HzYn7ntd6pDHEmB0B2EbIMwfADp3p2S9GRd2D3RnwoJAxc0Sjz2178WPPLG3S5LGPb5LIkQWkieYPwGUTRNXhMz/l2MZeJOj"
+    "jYVEfyB+apSAbUaofXQ0wLZteu3Zf/yXQdD3Lo6aUV4v0DsHThLf5UUlahaT6BGDdayEpo6AQml2ArTqKbN49AKffn5EVAmFo8/P"
+    "Tt73bmA0ALZptxqBgK207sz9DQlwnyK1SXSbYwF59JEfHbt+/MLLSUGBEuHHByrtzfv375g13QlliYnRHbR/xxemGe1rwKIBFZO2"
+    "l0ywtF0aBjzTMMUY2eJ3ezzHG25Pt+OL7phv6ukx6c4tRPTHA5W0vmb//h3TsejPT2777Tt2CLZsDZt33bCrsW7zAQpqlwt3onih"
+    "GLmC53f8EbzjLUs4Fv3gdzenfvG/gS0hcLs231QM3OzcztiyNZz92Wd+2jdydr8K6heJzheByPPAH+HAm+BXWKLrmxP3fTwGf3vk"
+    "vtEfudu5XbBlazh79w3frY+cNajC+m8Id3RiM1BPJMjPA/9chUAkdvkqFZHoM82J+z6QgK99by4P3e7cLhgdDZrbv/ad+vBZ/UpV"
+    "LwJHqUNNzwN/xAGfMG8QJf7+9TH4owFwO5ddVPfY/Y4dwOho0PzR1/+pb+SsAyB6PZEKwDoSOjb6448N4GNXL2nJ0gL9nubE/R9P"
+    "3D3udmG9FaVv2RJi+/Zo6MW//ypC+DekwtNFz0lSqhPMX5b1PPDLCLwGSBGFJKIfZuI/nBu//8dlOn9hEiBTBzsZW7aEcz//x519"
+    "Qxu/IqgNEPAKUkEAjjiepifkVhU/D/yy6nkGCERhkAw0/Hw9mL760PhDj/UK/iL6YvII0vBpV18AoT8D4fUAQbgDCEcJ/YdKF8Pz"
+    "wB9u0CEAhURBGiP5Lpg/0py6/y5jU+vlbIwiYFSlC2H1Kb/7ugD0NoG+klSlBtHJOuD0gsmIIVDPtfGLaQbpBfgeyZOeY+Cdk5OK"
+    "jTuV2N+6BdAtJPKlmcl7f2BsTl7oRS6hM26rAq6VtMdqcNPoqUpwGUS/AcB5BFqTjgwxR7cvvgtnJXd8+ZyBFe0XJEqqdwUQmRDI"
+    "PQBuZabbW1P3Pma8mRZLlX4YWiNHEztiWyZ2hk4ZfSHr6DyCXAjhswHZJMAQIOtKgTuc7VviG0dzRO94Z/vTfoKMC+hxQB6AqJ+I"
+    "onvmxu/Z1e2+L+bn/wM3EHimgrSx6AAAAABJRU5ErkJggg=="
+)
+
+
+def app_icon():
+    pm = QtGui.QPixmap()
+    pm.loadFromData(base64.b64decode(APP_ICON_B64), "PNG")
+    return QtGui.QIcon(pm)
+
+
 def main():
     demo = "--demo" in sys.argv
     mic = None
@@ -1798,8 +1992,15 @@ def main():
         if mic:
             start_listener(mic)
         threading.Thread(target=SP.poll_forever, daemon=True).start()
+    if sys.platform == "win32":       # own taskbar identity, so Windows shows OUR icon, not Python's
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LiveLyrics.App")
+        except Exception:
+            pass
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("LiveLyrics")
+    app.setWindowIcon(app_icon())
     ov = Overlay(mic, demo)
     ov.show()
     app.aboutToQuit.connect(lambda: (state.__setitem__("running", False), ov.save_geometry()))

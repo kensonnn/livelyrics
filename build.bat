@@ -14,7 +14,7 @@ REM Remove any old build so nothing stale gets reused.
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-python -m PyInstaller --noconfirm --clean --onedir --noconsole --name LiveLyrics --hidden-import livelyrics ^
+python -m PyInstaller --noconfirm --clean --onedir --noconsole --name LiveLyrics --icon livelyrics.ico --hidden-import livelyrics ^
   --hidden-import PySide6.QtCore --hidden-import PySide6.QtGui --hidden-import PySide6.QtWidgets ^
   --collect-all PySide6 ^
   --collect-all shazamio --collect-all shazamio_core ^
