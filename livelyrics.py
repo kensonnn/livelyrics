@@ -56,7 +56,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 6   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 7   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -305,7 +305,7 @@ class Mic:
             fast = float(np.linalg.norm(a - b) / math.sqrt(len(a)))
             if fast > FAST_CHANGE_THRESHOLD * self.sens * (0.6 if self.watch else 1.0):
                 self.pending = (now - 0.6, False, False)
-                self.cool_until = now + 8.0 * self.sens
+                self.cool_until = now + 15.0 * self.sens
                 log(f"sound trigger (fast jump {fast:.2f})")
                 return
         if len(self.feat) < 70:
@@ -333,11 +333,11 @@ class Mic:
 
         if gap:
             self.pending = (gap_end_t - 0.3, False, False)
-            self.cool_until = now + 8.0
+            self.cool_until = now + 15.0
             log(f"sound trigger (silence gap, dist {dist:.2f})")
         elif cfg["skip_assist"] and dist > SPEC_CHANGE_THRESHOLD * self.sens * (0.6 if self.watch else 1.0):
             self.pending = (now - 1.5, False, False)
-            self.cool_until = now + 8.0
+            self.cool_until = now + 15.0
             log(f"sound trigger (spectral change {dist:.2f})")
 
     def force_check(self, strong=False, manual=False):
@@ -391,6 +391,7 @@ def to_wav(audio, sr):
 
 LOG_PATH = os.path.join(os.path.dirname(SETTINGS_PATH), "log.txt")
 last_error = {"msg": None}
+net = {"fails": 0}            # consecutive failed Shazam requests (shared with the listener)
 last_info = {"rms": 0.0, "secs": 0.0}
 _log_t = {}
 
@@ -429,7 +430,7 @@ async def _recognize_hedged(shazam, wav):
         done, _ = await asyncio.wait(tasks, timeout=max(wait, 0.05),
                                      return_when=asyncio.FIRST_COMPLETED)
         if not done:
-            if not hedged:
+            if not hedged and net["fails"] < 2:
                 hedged = True
                 try:
                     from shazamio import Shazam as _Fresh
@@ -505,8 +506,9 @@ def norm_name(text):
 HOLD_SECONDS = 25.0       # no match for this long before we give up on the known song
 SWITCH_CONFIRMATIONS = 2  # a *different* song must be reported this many times in a row
 END_LEAD = 4.0            # start paying attention this many seconds before the song should end
-STABLE_INTERVAL = 4.0     # routine check interval once a song is confirmed (skips, ends and
+STABLE_INTERVAL = 8.0     # routine check interval once a song is confirmed (skips, ends and
                           # the N key trigger instant checks anyway; this also spares Shazam)
+BACKOFF = [0.5, 1.0, 4.0, 8.0, 15.0, 30.0, 45.0, 60.0, 90.0, 120.0]   # seconds to wait after the Nth failure in a row
 SAME_RETRIES = 5          # "still the same song" answers tolerated after a skip / the end
 END_MSG = "Song ended - looking for the next one..."
 SKIP_MSG = "Looking for the new song..."
@@ -614,15 +616,25 @@ async def listen_session(mic):
         # --- Shazam itself failed (offline / rate limited): say so and back off
         if found is None and last_error["msg"]:
             fails += 1
+            net["fails"] = fails
             if fails in (1, 5, 20) or fails % 50 == 0:
                 log(f"Shazam error #{fails}: {last_error['msg']}")
+            wait = BACKOFF[min(fails - 1, len(BACKOFF) - 1)]
+            if wait >= 8:
+                log_throttled("sz_pause", f"Shazam not responding ({fails} failures in a row) - pausing {wait:.0f}s "
+                              "so it can recover", 20)
             with state_lock:
                 if not state["title"]:
-                    state["status"] = NET_MSG
-            if last_error["msg"].startswith("Shazam did not answer"):
-                await asyncio.sleep(0.5 if fails < 3 else min(1.5 * (fails - 2), 10.0))
-            else:
-                await asyncio.sleep(min(2.0 * fails, 20.0))
+                    state["status"] = (f"Shazam isn't responding - pausing {wait:.0f}s, "
+                                       "or link Spotify in Settings" if wait >= 8 else NET_MSG)
+            waited = 0.0
+            while waited < wait and state["running"]:        # pressing N / R ends the pause early
+                await asyncio.sleep(0.5)
+                waited += 0.5
+                if mic.pending and mic.pending[2]:
+                    break
+            mic.pending = mic.pending if (mic.pending and mic.pending[2]) else None   # drop stale sound triggers
+            t_cut = None if not manual else t_cut
             last_try = time.time()
             continue
         if found is None and not last_error["msg"]:
@@ -638,6 +650,7 @@ async def listen_session(mic):
         if fails:
             log(f"Shazam OK again after {fails} errors")
             fails = 0
+            net["fails"] = 0
             with state_lock:
                 if state["status"] == NET_MSG:
                     state["status"] = "" if state["title"] else "Listening..."

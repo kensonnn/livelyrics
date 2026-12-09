@@ -3,7 +3,8 @@ REM Builds LiveLyrics. Run this from the folder containing livelyrics.py.
 REM Needs Python 3.11 or 3.12 (python.org) and ffmpeg on PATH.
 
 python -m pip install --upgrade pip
-python -m pip install sounddevice numpy requests shazamio PySide6-Essentials pyinstaller
+python -m pip install sounddevice numpy requests PySide6-Essentials pyinstaller
+python -m pip install --upgrade shazamio
 if errorlevel 1 goto fail
 
 REM Make sure the packages really are visible to THIS python before building.
