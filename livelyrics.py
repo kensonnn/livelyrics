@@ -42,8 +42,9 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 # --------------------------------------------------------------- tunables
 SHAZAM_RATE = 16000
 PERIODIC_WINDOW = 5.5      # seconds of audio used for routine checks
-SHAZAM_TIMEOUT = 7.0       # give up on one request after this long (the library waits minutes)
-MIN_NEW_AUDIO = 2.0        # after a suspected change, wait for this much new audio
+HEDGE_AFTER = 2.5          # no answer after this long: send a second request alongside
+SHAZAM_TIMEOUT = 8.0       # give up on one request after this long (the library waits minutes)
+MIN_NEW_AUDIO = 2.5        # after a suspected change, wait for this much new audio
 RETRY_EVERY = 1.0          # retry gap after a failed post-change attempt
 MAX_CUT_TRIES = 7   # beat-only intros may need several tries with longer audio
 MISSES_BEFORE_CLEAR = 3
@@ -55,7 +56,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 5   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 6   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -259,6 +260,7 @@ class Mic:
         self.lock = threading.Lock()
         self.pending = None
         self.cool_until = 0.0
+        self.sens = 1.0              # grows after false alarms (music with heavy beats), eases back after real changes
         self.watch = False           # True around the expected end of the song: be more sensitive
         self.latency = 0.1
         self.stream = None
@@ -301,9 +303,9 @@ class Mic:
             a = np.mean([e[2] for e in ff[-3:]], axis=0)
             b = np.mean([e[2] for e in ff[-13:-3]], axis=0)
             fast = float(np.linalg.norm(a - b) / math.sqrt(len(a)))
-            if fast > FAST_CHANGE_THRESHOLD * (0.6 if self.watch else 1.0):
+            if fast > FAST_CHANGE_THRESHOLD * self.sens * (0.6 if self.watch else 1.0):
                 self.pending = (now - 0.6, False, False)
-                self.cool_until = now + 8.0
+                self.cool_until = now + 8.0 * self.sens
                 log(f"sound trigger (fast jump {fast:.2f})")
                 return
         if len(self.feat) < 70:
@@ -333,7 +335,7 @@ class Mic:
             self.pending = (gap_end_t - 0.3, False, False)
             self.cool_until = now + 8.0
             log(f"sound trigger (silence gap, dist {dist:.2f})")
-        elif cfg["skip_assist"] and dist > SPEC_CHANGE_THRESHOLD * (0.6 if self.watch else 1.0):
+        elif cfg["skip_assist"] and dist > SPEC_CHANGE_THRESHOLD * self.sens * (0.6 if self.watch else 1.0):
             self.pending = (now - 1.5, False, False)
             self.cool_until = now + 8.0
             log(f"sound trigger (spectral change {dist:.2f})")
@@ -412,6 +414,45 @@ def log(msg):
         pass
 
 
+async def _recognize_hedged(shazam, wav):
+    """Ask Shazam; if it is slow, race a second request on a fresh connection and take the first
+    good answer. A stalled connection then costs ~2.5 s instead of the full timeout."""
+    tasks = {asyncio.ensure_future(shazam.recognize(wav))}
+    started = time.time()
+    hedged = False
+    last_exc = None
+    while tasks:
+        left = SHAZAM_TIMEOUT - (time.time() - started)
+        wait = min(HEDGE_AFTER - (time.time() - started), left) if not hedged else left
+        if wait <= 0 and hedged:
+            break
+        done, _ = await asyncio.wait(tasks, timeout=max(wait, 0.05),
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            if not hedged:
+                hedged = True
+                try:
+                    from shazamio import Shazam as _Fresh
+                    tasks.add(asyncio.ensure_future(_Fresh().recognize(wav)))
+                    log_throttled("sz_hedge", "Shazam slow - sent a second request", 10)
+                except Exception:
+                    pass
+                continue
+            break
+        for t in done:
+            tasks.discard(t)
+            if t.exception() is None:
+                for o in tasks:
+                    o.cancel()
+                return t.result()
+            last_exc = t.exception()
+    for o in tasks:
+        o.cancel()
+    if last_exc is not None:
+        raise last_exc
+    raise asyncio.TimeoutError()
+
+
 async def identify(shazam, audio, sr):
     """Return (key, title, artist, offset) or None. Network/Shazam errors go to last_error."""
     if audio is None or len(audio) < sr * 1.8:
@@ -425,7 +466,7 @@ async def identify(shazam, audio, sr):
         return None
     t_req = time.time()
     try:
-        res = await asyncio.wait_for(shazam.recognize(wav), SHAZAM_TIMEOUT)
+        res = await _recognize_hedged(shazam, wav)
     except asyncio.TimeoutError:
         last_error["msg"] = f"Shazam did not answer within {SHAZAM_TIMEOUT:.0f}s"
         log_throttled("sz_slow", last_error["msg"], 5)
@@ -579,7 +620,7 @@ async def listen_session(mic):
                 if not state["title"]:
                     state["status"] = NET_MSG
             if last_error["msg"].startswith("Shazam did not answer"):
-                await asyncio.sleep(0.5)             # just a slow request: try again right away
+                await asyncio.sleep(0.5 if fails < 3 else min(1.5 * (fails - 2), 10.0))
             else:
                 await asyncio.sleep(min(2.0 * fails, 20.0))
             last_try = time.time()
@@ -634,6 +675,9 @@ async def listen_session(mic):
              norm_name(artist) == norm_name(cur_artist)))
 
         if same:
+            if t_cut is not None and not manual and not ended:
+                mic.sens = min(2.5, mic.sens * 1.3)          # false alarm: the song never changed
+                log_throttled("sens", f"sound trigger was a false alarm - detector sensitivity now x{1 / mic.sens:.2f}", 5)
             # after a skip / past the expected end, "same song" is suspicious: look a few more
             # times using only the newest audio before believing it
             if (manual or ended) and t_cut is not None and end_same < SAME_RETRIES:
@@ -649,7 +693,9 @@ async def listen_session(mic):
                 state["hidden"] = False
                 if state["status"] in (END_MSG, SKIP_MSG):
                     state["status"] = ""
-                if old_anchor is None:
+                if old_anchor is not None and last_info["secs"] < 4.0:
+                    pass                                     # too short to trust for timing
+                elif old_anchor is None:
                     anchors.clear()
                     anchors.append(new_anchor)
                     state["anchor"] = new_anchor
@@ -682,6 +728,7 @@ async def listen_session(mic):
         end_same = 0
         cand_key, cand_n = None, 0
         last_ok = time.time()
+        mic.sens = max(1.0, mic.sens * 0.9)
         anchors.clear()
         anchors.append(new_anchor)
         log(f"now playing: {title!r} - {artist!r}" + (f" ({time.time() - end_t:+.1f}s vs expected end of previous song)" if end_t else ""))
