@@ -12,6 +12,7 @@ Controls
   Up / Down .................. nudge timing +/- 0.5 s for this song only
   + / - (or Ctrl+wheel) ...... font size
   R .......................... re-listen right now
+  W .......................... swap to the other song (when "Not it? Try..." is shown)
   S .......................... settings (speed, sync, opacities, size, layout)
   Esc ........................ quit
 """
@@ -56,7 +57,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 7   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 8   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -85,6 +86,8 @@ state = {
     "manual_offset": 0.0,
     "duration": None,      # song length in seconds (from the lyrics service / Spotify)
     "paused_at": None,     # song position (s) while Spotify is paused, else None
+    "alt": None,           # the other candidate the app was unsure about (can be swapped to)
+    "rejected": {},        # song keys the user swapped away from -> ignore until this time
     "hidden": False,       # a gap was heard; hide old lyrics until confirmed
     "running": True,
     "gen": 0,              # bumps on every song switch
@@ -487,10 +490,51 @@ async def identify(shazam, audio, sr):
             float(matches[0].get("offset", 0.0)))
 
 
+ALT_SHOW_SECONDS = 150.0
+REJECT_SECONDS = 150.0
+
+
+def _refetch(key, title, artist):
+    lines, synced, dur = fetch_lyrics(title, artist)
+    with state_lock:
+        if state["key"] == key:
+            state["lyrics"], state["plain"] = lines, not synced
+            state["status"] = "" if lines else "No lyrics found"
+            if dur and not state["duration"]:
+                state["duration"] = dur
+
+
+def swap_song():
+    """Switch to the other candidate. Pressing again switches back. The song swapped away from is
+    ignored for a while so the next 'feel good' chorus doesn't flip it right back."""
+    with state_lock:
+        alt = state["alt"]
+        if not alt or time.time() - alt["t"] > ALT_SHOW_SECONDS:
+            return None
+        cur = dict(key=state["key"], title=state["title"], artist=state["artist"],
+                   lyrics=state["lyrics"], plain=state["plain"], anchor=state["anchor"],
+                   duration=state["duration"], t=time.time())
+        rej = {k: v for k, v in state["rejected"].items() if v > time.time()}
+        rej.pop(alt["key"], None)
+        if cur["key"]:
+            rej[cur["key"]] = time.time() + REJECT_SECONDS
+        state.update(title=alt["title"], artist=alt["artist"], lyrics=alt["lyrics"],
+                     plain=alt["plain"], anchor=alt["anchor"], key=alt["key"],
+                     duration=alt["duration"], manual_offset=0.0, hidden=False,
+                     status="" if alt["lyrics"] else "Finding lyrics...", paused_at=None,
+                     alt=cur if cur["key"] else None, rejected=rej, gen=state["gen"] + 1)
+        need_lyrics = not alt["lyrics"]
+    log(f"swapped to {alt['title']!r} - {alt['artist']!r}")
+    if need_lyrics:
+        threading.Thread(target=_refetch, args=(alt["key"], alt["title"], alt["artist"]),
+                         daemon=True).start()
+    return alt["title"]
+
+
 def clear_song(status="Listening..."):
     with state_lock:
         state.update(status=status, title="", artist="", lyrics=[], anchor=None,
-                     key=None, hidden=False, duration=None, paused_at=None,
+                     key=None, hidden=False, duration=None, paused_at=None, alt=None,
                      gen=state["gen"] + 1)
 
 
@@ -682,6 +726,14 @@ async def listen_session(mic):
         with state_lock:
             cur_key, cur_title, cur_artist = state["key"], state["title"], state["artist"]
             old_anchor = state["anchor"]
+            rejected_until = state["rejected"].get(key, 0.0)
+            cur_snap = dict(key=cur_key, title=cur_title, artist=cur_artist, lyrics=state["lyrics"],
+                            plain=state["plain"], anchor=old_anchor, duration=state["duration"],
+                            t=time.time())
+        if rejected_until > time.time() and cur_key is not None and key != cur_key:
+            last_ok = time.time()                  # the user said "not this one": keep what they chose
+            misses, cand_key, cand_n = 0, None, 0
+            continue
         same = cur_key is not None and (
             cur_key == key or
             (norm_name(title) == norm_name(cur_title) and
@@ -735,6 +787,9 @@ async def listen_session(mic):
                 last_try = 0.0                   # no dimming here: a stray answer is common
                 continue
 
+        # a flip on a routine check (not a skip, not the song ending) is where Shazam may have picked
+        # the wrong one of two similar songs: keep the old one around so the user can swap back
+        flip = cur_key is not None and not (near_end or manual or t_cut is not None)
         confirm = 0
         t_cut = None
         manual = False
@@ -748,7 +803,10 @@ async def listen_session(mic):
         with state_lock:
             state.update(status="Finding lyrics...", title=title, artist=artist,
                          lyrics=[], anchor=new_anchor, key=key, hidden=False,
-                         manual_offset=0.0, duration=None, paused_at=None, gen=state["gen"] + 1)
+                         manual_offset=0.0, duration=None, paused_at=None,
+                         alt=cur_snap if flip else None, gen=state["gen"] + 1)
+            if manual:
+                state["rejected"] = {}
         lines, synced, duration = await asyncio.to_thread(fetch_lyrics, title, artist)
 
         # Shazam answers a moment after it heard the audio. If that song would already be over
@@ -1064,7 +1122,7 @@ class Spotify:
             else:
                 state.update(status="Finding lyrics...", title=name, artist=artist_show,
                              lyrics=[], anchor=anchor, key=key, hidden=False, manual_offset=0.0,
-                             duration=dur, paused_at=None if playing else progress,
+                             duration=dur, paused_at=None if playing else progress, alt=None,
                              gen=state["gen"] + 1)
         if not same:
             log(f"Spotify: now playing {name!r} - {artist_show!r} at {pos:.0f}s")
@@ -1219,6 +1277,7 @@ class Overlay(QtWidgets.QWidget):
         self.toast = ("", 0.0)
         self.settings_dlg = None
         self._press = None
+        self._swap_rect = None
         self._last_t = time.perf_counter()
         self._last_paint = 0.0
 
@@ -1304,6 +1363,11 @@ class Overlay(QtWidgets.QWidget):
             self.mic.force_check(strong=True, manual=True)
         self.show_toast("Looking for the new song...")
 
+    def do_swap(self):
+        name = swap_song()
+        if name:
+            self.show_toast(f"Switched to {name}")
+
     def show_toast(self, text):
         self.toast = (text, time.time() + 1.6)
         self._last_paint = 0.0
@@ -1353,6 +1417,8 @@ class Overlay(QtWidgets.QWidget):
             self.relisten()
         elif k == Qt.Key_N:
             self.skip_now()
+        elif k == Qt.Key_W:
+            self.do_swap()
         elif k == Qt.Key_S:
             self.open_settings()
         else:
@@ -1377,6 +1443,9 @@ class Overlay(QtWidgets.QWidget):
 
     def button_at(self, pos):
         W = self.width()
+        r = self._swap_rect
+        if r is not None and r.contains(QPointF(pos)):
+            return "swap"
         if 4 <= pos.y() < 32:
             if pos.x() > W - 34:
                 return "close"
@@ -1425,6 +1494,8 @@ class Overlay(QtWidgets.QWidget):
         if pressed and self.button_at(pos) == pressed:
             if pressed == "close":
                 self.quit()
+            elif pressed == "swap":
+                self.do_swap()
             else:
                 self.show_menu(e.globalPosition().toPoint())
 
@@ -1527,6 +1598,7 @@ class Overlay(QtWidgets.QWidget):
         wrap_flags = int(halign | Qt.AlignTop | Qt.TextWordWrap)
 
         # ---- header
+        self._swap_rect = None
         y = 14.0
         if st["title"]:
             tf = QtGui.QFont("Segoe UI")
@@ -1553,7 +1625,25 @@ class Overlay(QtWidgets.QWidget):
                 p.setFont(sf)
                 p.setPen(qcolor(s_["artist_color"], ta * 0.65))
                 p.drawText(QRectF(pad, y + 2, text_w, 20), int(halign | Qt.AlignTop), st["status"])
-            y += 18                      # always reserved, so the lyrics never jump
+            self._swap_rect = None
+            alt = st.get("alt")
+            if alt and not st["status"] and time.time() - alt["t"] < ALT_SHOW_SECONDS:
+                pf = QtGui.QFont("Segoe UI")
+                pf.setPointSizeF(8.5)
+                fm = QtGui.QFontMetrics(pf)
+                label = fm.elidedText("\u21C4  Not it? Try: " + alt["title"], Qt.ElideRight, int(text_w - 22))
+                pw = fm.horizontalAdvance(label) + 22
+                px = (W - pw) / 2 if center else pad
+                self._swap_rect = QRectF(px, y + 1, pw, 20)
+                pp = QtGui.QPainterPath()
+                pp.addRoundedRect(self._swap_rect, 10, 10)
+                p.setOpacity(ta)
+                p.fillPath(pp, QtGui.QColor(255, 255, 255, 38))
+                p.setFont(pf)
+                p.setPen(qcolor(s_["title_color"]))
+                p.drawText(self._swap_rect, int(Qt.AlignCenter), label)
+                p.setOpacity(1.0)
+            y += 24                      # always reserved, so the lyrics never jump
         y += 14
         area_top, area_bot = y, H - 22.0
 
