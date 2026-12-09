@@ -55,7 +55,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 4   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 5   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -107,16 +107,23 @@ def parse_lrc(text):
 
 
 def _lrclib(path, params):
-    try:
-        r = requests.get("https://lrclib.net/api/" + path, params=params, headers=UA, timeout=10)
-        return r.json() if r.status_code == 200 else None
-    except Exception:
-        return None
+    """One LRCLIB request, retried once on a network hiccup (not on a plain 'not found')."""
+    for attempt in range(2):
+        try:
+            r = requests.get("https://lrclib.net/api/" + path, params=params, headers=UA, timeout=8)
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code in (404, 400):
+                return None
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return None
 
 
 def _pick(data):
     """Turn an LRCLIB record into (lines, synced, duration)."""
-    if not data:
+    if not data or not isinstance(data, dict):
         return None
     try:
         dur = float(data.get("duration")) if data.get("duration") else None
@@ -129,24 +136,39 @@ def _pick(data):
     return None
 
 
-def fetch_lyrics(title, artist, album=None, duration=None):
-    """Return (lines, synced_flag, duration_seconds_or_None). Both endpoints run in parallel."""
-    params = {"track_name": title, "artist_name": artist}
-    exact_params = dict(params)
+def _clean_title(t):
+    import re
+    t = re.sub(r"\s*[\(\[].*?[\)\]]", "", t or "")                    # (feat. X) (Remastered) [Live]
+    t = re.sub(r"\s+-\s+.*$", "", t)                                  # "Song - Remastered 2011"
+    t = re.sub(r"\s+(feat\.?|ft\.?|featuring)\s+.*$", "", t, flags=re.I)
+    return t.strip() or (t or "")
+
+
+def _first_artist(a):
+    import re
+    first = re.split(r"\s*(?:&|,|;|/|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b|\bx\b)\s*", a or "",
+                     maxsplit=1, flags=re.I)[0].strip()
+    return first or (a or "")
+
+
+def _lookup(title, artist, album=None, duration=None):
+    """Exact lookup and fuzzy search in parallel for one title/artist spelling."""
+    exact_params = {"track_name": title, "artist_name": artist}
     if album:
         exact_params["album_name"] = album
     if duration:
         exact_params["duration"] = int(round(duration))
     out = {}
 
-    def run(name, path):
-        out[name] = _lrclib(path, exact_params if name == "get" else params)
-    threads = [threading.Thread(target=run, args=("get", "get")),
-               threading.Thread(target=run, args=("search", "search"))]
+    def run(name, path, prm):
+        out[name] = _lrclib(path, prm)
+    threads = [threading.Thread(target=run, args=("get", "get", exact_params)),
+               threading.Thread(target=run, args=("search", "search",
+                                                  {"track_name": title, "artist_name": artist}))]
     for t in threads:
         t.start()
     for t in threads:
-        t.join(12)
+        t.join(20)
     exact = _pick(out.get("get"))
     if exact:
         return exact
@@ -156,7 +178,64 @@ def fetch_lyrics(title, artist, album=None, duration=None):
             got = _pick(rec)
             if got:
                 return got
-    return [], False, None
+    return None
+
+
+def _free_search(title, artist):
+    """Last resort: free-text search, accepting only results whose title looks right."""
+    res = _lrclib("search", {"q": f"{title} {artist}"})
+    if not isinstance(res, list):
+        return None
+    want = norm_name(title)
+    ok = [r for r in res if want and (want in norm_name(r.get("trackName", ""))
+                                      or norm_name(r.get("trackName", "")) in want)]
+    for rec in sorted(ok, key=lambda x: not x.get("syncedLyrics")):
+        got = _pick(rec)
+        if got:
+            return got
+    return None
+
+
+def _itunes_duration(title, artist):
+    """Song length from Apple's public search, used when LRCLIB has no length."""
+    try:
+        r = requests.get("https://itunes.apple.com/search", timeout=6, headers=UA,
+                         params={"term": f"{title} {artist}", "entity": "song", "limit": 8})
+        want_t, want_a = norm_name(_clean_title(title)), norm_name(_first_artist(artist))
+        for rec in (r.json().get("results") or []):
+            if (norm_name(_clean_title(rec.get("trackName", ""))) == want_t
+                    and want_a and want_a in norm_name(rec.get("artistName", ""))
+                    and rec.get("trackTimeMillis")):
+                return rec["trackTimeMillis"] / 1000.0
+    except Exception:
+        pass
+    return None
+
+
+def fetch_lyrics(title, artist, album=None, duration=None):
+    """Return (lines, synced_flag, duration_seconds_or_None).
+    Tries Shazam's exact spelling first, then cleaned-up title / first artist, then free search."""
+    tries, seen = [(title, artist, album, duration)], {(title, artist)}
+    ct, fa = _clean_title(title), _first_artist(artist)
+    for t_, a_ in ((ct, artist), (title, fa), (ct, fa)):
+        if (t_, a_) not in seen:
+            seen.add((t_, a_))
+            tries.append((t_, a_, None, None))
+    found = None
+    for t_, a_, al_, d_ in tries:
+        found = _lookup(t_, a_, al_, d_)
+        if found:
+            break
+    if not found:
+        found = _free_search(ct, fa)
+    if not found:
+        log(f"no lyrics found for {title!r} - {artist!r} (tried {len(tries)} spellings + free search)")
+        dur = duration or _itunes_duration(title, artist)
+        return [], False, dur
+    lines, synced, dur = found
+    if not dur:
+        dur = duration or _itunes_duration(title, artist)
+    return lines, synced, dur
 
 
 # ------------------------------------------------------- microphone + change
@@ -430,7 +509,7 @@ async def listen_session(mic):
             if dur:
                 end_t = anchor + dur
             elif lines_:
-                end_t = anchor + lines_[-1][0] + 20.0     # no length known: last lyric + outro
+                end_t = anchor + lines_[-1][0] + 14.0     # no length known: last lyric + outro
         near_end = end_t is not None and now >= end_t - END_LEAD
         ended = end_t is not None and now >= end_t + 1.0
         watching = end_t is not None and end_t - 15.0 <= now <= end_t + 30.0
