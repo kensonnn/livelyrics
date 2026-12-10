@@ -57,7 +57,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 9   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 10   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -1764,9 +1764,38 @@ QSlider::sub-page:horizontal { background: #4da3ff; border-radius: 3px; }
 QSlider::handle:horizontal { background: #ffffff; width: 14px; margin: -5px 0; border-radius: 7px; }
 """
 
+THEMES = (   # name: title, artist/small text, lyrics, background top, background bottom
+    ("Midnight",        "#4da3ff", "#9aa3b8", "#ffffff", "#1c2f6b", "#0a0e1f"),
+    ("Sunset",          "#ffb347", "#e8b4a0", "#fff4ec", "#b5446e", "#2a1233"),
+    ("Emerald Night",   "#3ddc97", "#8fb5a3", "#f2fff8", "#0f4a3c", "#07140f"),
+    ("Ocean",           "#5ce1e6", "#8fb8c9", "#ffffff", "#0b4f6c", "#061a24"),
+    ("Rose Quartz",     "#ff7eb6", "#d9a3bd", "#fff0f6", "#6b2a4e", "#1d0d18"),
+    ("Amber Glow",      "#ffc857", "#c9b58a", "#fff8e6", "#5a3a12", "#140d05"),
+    ("Lavender Haze",   "#c4a7ff", "#a79bc9", "#faf7ff", "#3d2f7a", "#130f26"),
+    ("Neon Tokyo",      "#00f5d4", "#f15bb5", "#ffffff", "#2d0a4e", "#0a0220"),
+    ("Crimson",         "#ff5c5c", "#c99a9a", "#fff1f1", "#6b1420", "#190509"),
+    ("Graphite",        "#ffffff", "#9a9a9a", "#f0f0f0", "#2b2b2b", "#0d0d0d"),
+    ("Paper (light)",   "#1b5fd1", "#6b7280", "#1f2430", "#f4f1ea", "#dcd6c8"),
+)
+
 COLOR_ROWS = (("title_color", "Song title color"), ("artist_color", "Artist / small text color"),
               ("lyrics_color", "Lyrics color"), ("bg_top", "Background color (top)"),
               ("bg_bottom", "Background color (bottom)"))
+
+
+class WheelGuard(QtCore.QObject):
+    """Stops dropdowns and sliders reacting to the mouse wheel while you scroll the page past them."""
+
+    def __init__(self, scroll):
+        super().__init__(scroll)
+        self.scroll = scroll
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Wheel and not obj.hasFocus():
+            sb = self.scroll.verticalScrollBar()
+            sb.setValue(sb.value() - int(ev.angleDelta().y() / 120 * 60))
+            return True
+        return False
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -1876,6 +1905,20 @@ class SettingsDialog(QtWidgets.QDialog):
         self.add_slider("radius", "Corner roundness", "0 = square corners.", 0, 40, 1,
                         lambda v: f"{int(v)} px")
 
+        self.heading("Color themes")
+        grid = QtWidgets.QGridLayout()
+        for n, (name, tc, ac, lc, top, bot) in enumerate(THEMES):
+            b = QtWidgets.QPushButton(name)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setMinimumHeight(34)
+            b.setStyleSheet(f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, "
+                            f"stop:0 {top}, stop:1 {bot}); color: {tc}; border: 1px solid #3a4470; "
+                            f"border-radius: 8px; font-weight: 600; }} "
+                            f"QPushButton:hover {{ border: 1px solid #ffffff; }}")
+            b.clicked.connect(lambda _=False, t=(tc, ac, lc, top, bot): self.apply_theme(t))
+            grid.addWidget(b, n // 3, n % 3)
+        self.box.addLayout(grid)
+
         self.heading("Colors")
         for key, label in COLOR_ROWS:
             row = QtWidgets.QHBoxLayout()
@@ -1924,9 +1967,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.snd_cb.setChecked(bool(S["skip_assist"]))
         self.snd_cb.toggled.connect(lambda on: ov.apply_setting("skip_assist", bool(on)))
         self.box.addWidget(self.snd_cb)
-        hint = QtWidgets.QLabel("Off by default: beats and drops can fool it and make the lyrics "
-                                "flicker. Press N any time you skip a song to look for the new "
-                                "one right away.")
+        hint = QtWidgets.QLabel("On by default. It makes the app re-check when the sound changes "
+                                "suddenly, and it calms itself down if heavy beats fool it. Press "
+                                "N any time you skip a song to look for the new one right away.")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         self.box.addWidget(hint)
@@ -1946,6 +1989,11 @@ class SettingsDialog(QtWidgets.QDialog):
         btns.addStretch(1)
         btns.addWidget(b3)
         outer.addLayout(btns)
+
+        self.guard = WheelGuard(scroll)               # scrolling the page must not change a dropdown/slider
+        for w in (content.findChildren(QtWidgets.QComboBox) + content.findChildren(QtWidgets.QAbstractSlider)):
+            w.setFocusPolicy(Qt.StrongFocus)
+            w.installEventFilter(self.guard)
 
     # ---- spotify
     def connect_spotify(self):
@@ -2006,6 +2054,11 @@ class SettingsDialog(QtWidgets.QDialog):
             lum = QtGui.QColor(col).lightness()
             btn.setStyleSheet(f"background:{col}; color:{'#000' if lum > 140 else '#fff'};")
             btn.setText(col.upper())
+
+    def apply_theme(self, t):
+        for (key, _), val in zip(COLOR_ROWS, t):
+            self.ov.apply_setting(key, val)
+        self.refresh_swatches()
 
     def pick_color(self, key, label):
         old = self.ov.s[key]
