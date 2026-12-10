@@ -57,7 +57,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 8   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 9   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -2008,10 +2008,19 @@ class SettingsDialog(QtWidgets.QDialog):
             btn.setText(col.upper())
 
     def pick_color(self, key, label):
-        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.ov.s[key]), self, label)
-        if c.isValid():
-            self.ov.apply_setting(key, c.name())
-            self.refresh_swatches()
+        old = self.ov.s[key]
+        dlg = QtWidgets.QColorDialog(QtGui.QColor(old), self)
+        dlg.setWindowTitle(label)
+        dlg.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+
+        def live(c):                                   # every drag in the picker shows up right away
+            if c.isValid():
+                self.ov.apply_setting(key, c.name())
+                self.refresh_swatches()
+        dlg.currentColorChanged.connect(live)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:   # Cancel: put the old color back
+            self.ov.apply_setting(key, old)
+        self.refresh_swatches()
 
     def refresh_from_settings(self):
         for key, (sl, step, fmt, val) in self.sliders.items():
