@@ -57,7 +57,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 10   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 11   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -155,6 +155,20 @@ def _first_artist(a):
     return first or (a or "")
 
 
+def _best(records, duration):
+    """Best usable record: synced beats plain; among equals the one closest in length to the song."""
+    cands = []
+    for rec in records:
+        got = _pick(rec)
+        if not got:
+            continue
+        rec_dur = got[2]
+        gap = abs(rec_dur - duration) if (duration and rec_dur) else 999.0
+        cands.append((0 if got[1] else 1, gap, got))
+    cands.sort(key=lambda c: (c[0], c[1]))
+    return cands[0][2] if cands else None
+
+
 def _lookup(title, artist, album=None, duration=None):
     """Exact lookup and fuzzy search in parallel for one title/artist spelling."""
     exact_params = {"track_name": title, "artist_name": artist}
@@ -173,19 +187,15 @@ def _lookup(title, artist, album=None, duration=None):
         t.start()
     for t in threads:
         t.join(20)
-    exact = _pick(out.get("get"))
-    if exact:
-        return exact
-    results = out.get("search") or []
-    if isinstance(results, list):
-        for rec in sorted(results, key=lambda x: not x.get("syncedLyrics")):
-            got = _pick(rec)
-            if got:
-                return got
-    return None
+    records = []
+    if isinstance(out.get("get"), dict):
+        records.append(out["get"])
+    if isinstance(out.get("search"), list):
+        records.extend(r for r in out["search"] if isinstance(r, dict))
+    return _best(records, duration)
 
 
-def _free_search(title, artist):
+def _free_search(title, artist, duration=None):
     """Last resort: free-text search, accepting only results whose title looks right."""
     res = _lrclib("search", {"q": f"{title} {artist}"})
     if not isinstance(res, list):
@@ -193,11 +203,7 @@ def _free_search(title, artist):
     want = norm_name(title)
     ok = [r for r in res if want and (want in norm_name(r.get("trackName", ""))
                                       or norm_name(r.get("trackName", "")) in want)]
-    for rec in sorted(ok, key=lambda x: not x.get("syncedLyrics")):
-        got = _pick(rec)
-        if got:
-            return got
-    return None
+    return _best(ok, duration)
 
 
 def _itunes_duration(title, artist):
@@ -216,9 +222,30 @@ def _itunes_duration(title, artist):
     return None
 
 
+def _estimate_times(lines, duration):
+    """Only plain text exists: spread the lines over the song so they still move along with it.
+    Rough (the user can nudge it with Up/Down), but far better than a static wall of text."""
+    texts = [l[1].strip() for l in lines]
+    while texts and not texts[-1]:
+        texts.pop()
+    while texts and not texts[0]:
+        texts.pop(0)
+    weights = [1.0 if t else 0.7 for t in texts]
+    if not texts or not duration or duration < 30:
+        return None
+    start, end = min(14.0, duration * 0.07), duration * 0.92
+    total, acc, out = sum(weights), 0.0, []
+    for t, w in zip(texts, weights):
+        out.append((start + (end - start) * acc / total, t))
+        acc += w
+    return out
+
+
 def fetch_lyrics(title, artist, album=None, duration=None):
-    """Return (lines, synced_flag, duration_seconds_or_None).
-    Tries Shazam's exact spelling first, then cleaned-up title / first artist, then free search."""
+    """Return (lines, synced, duration_seconds_or_None); synced is True, False (plain text only)
+    or "est" (plain text with estimated timing).
+    Tries Shazam's exact spelling first, then cleaned-up title / first artist, then free search,
+    and keeps going until it finds SYNCED lyrics (plain text is the fallback)."""
     tries, seen = [(title, artist, album, duration)], {(title, artist)}
     ct, fa = _clean_title(title), _first_artist(artist)
     for t_, a_ in ((ct, artist), (title, fa), (ct, fa)):
@@ -227,19 +254,35 @@ def fetch_lyrics(title, artist, album=None, duration=None):
             tries.append((t_, a_, None, None))
     found = None
     for t_, a_, al_, d_ in tries:
-        found = _lookup(t_, a_, al_, d_)
-        if found:
+        got = _lookup(t_, a_, al_, d_ or duration)
+        if got and (got[1] or found is None):
+            found = got
+        if found and found[1]:
             break
-    if not found:
-        found = _free_search(ct, fa)
+    if not (found and found[1]):
+        got = _free_search(ct, fa, duration)
+        if got and (got[1] or found is None):
+            found = got
     if not found:
         log(f"no lyrics found for {title!r} - {artist!r} (tried {len(tries)} spellings + free search)")
-        dur = duration or _itunes_duration(title, artist)
-        return [], False, dur
+        return [], False, duration or _itunes_duration(title, artist)
     lines, synced, dur = found
     if not dur:
         dur = duration or _itunes_duration(title, artist)
+    if not synced:
+        est = _estimate_times(lines, dur or duration)
+        log(f"only plain lyrics for {title!r}" + (" - using estimated timing" if est else ""))
+        if est:
+            return est, "est", dur
     return lines, synced, dur
+
+
+def lyric_status(lines, synced):
+    if not lines:
+        return "No lyrics found"
+    if synced == "est":
+        return "Timing estimated - no synced lyrics found"
+    return ""
 
 
 # ------------------------------------------------------- microphone + change
@@ -499,7 +542,7 @@ def _refetch(key, title, artist):
     with state_lock:
         if state["key"] == key:
             state["lyrics"], state["plain"] = lines, not synced
-            state["status"] = "" if lines else "No lyrics found"
+            state["status"] = lyric_status(lines, synced)
             if dur and not state["duration"]:
                 state["duration"] = dur
 
@@ -826,7 +869,7 @@ async def listen_session(mic):
                 state["duration"] = duration
                 state["lyrics"] = lines
                 state["plain"] = not synced
-                state["status"] = "" if lines else "No lyrics found"
+                state["status"] = lyric_status(lines, synced)
 
 
 async def listen_loop(mic):
@@ -1136,7 +1179,7 @@ class Spotify:
             if state["key"] == key:
                 state["lyrics"] = lines
                 state["plain"] = not synced
-                state["status"] = "" if lines else "No lyrics found"
+                state["status"] = lyric_status(lines, synced)
                 if d and not state["duration"]:
                     state["duration"] = d
 
