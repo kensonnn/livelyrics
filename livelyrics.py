@@ -57,7 +57,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 11   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 12   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -66,14 +66,14 @@ DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "radius": 18,         # corner roundness in pixels
             "title_color": "#4da3ff", "artist_color": "#9aa3b8", "lyrics_color": "#ffffff",
             "bg_top": "#1c2f6b", "bg_bottom": "#0a0e1f",
-            "hide_on_change": True,
+            "dim_on_skip": False,
             "skip_assist": True,   # notice skips from sudden sound changes (never dims the window)
             "source": "auto",     # auto | spotify | audio
             "spotify_client_id": "",
             "other_lines": 0.7,   # brightness of the lines around the current one
             "interval": 2.0,      # seconds between song checks
             "sync_delay": 0.0}    # seconds; + shows lyrics earlier, - later
-cfg = {"interval": DEFAULTS["interval"], "hide": True, "skip_assist": True, "source": "auto"}   # read live by the listener thread
+cfg = {"interval": DEFAULTS["interval"], "hide": False, "skip_assist": True, "source": "auto"}   # read live by the listener thread
 
 state_lock = threading.Lock()
 state = {
@@ -653,11 +653,6 @@ async def listen_session(mic):
             with state_lock:
                 state["status"] = END_MSG        # (the lyrics are only dimmed once the song is really over)
 
-        if ended and not manual:
-            with state_lock:
-                if state["key"] is not None and not state["hidden"] and state["status"] == END_MSG:
-                    state["hidden"] = True
-
         # --- change hints from the microphone (or the N / R keys)
         ch = mic.pop_change()
         if ch:
@@ -668,7 +663,7 @@ async def listen_session(mic):
                 cand_key, cand_n = None, 0
                 log("N pressed: looking for a new song")
                 with state_lock:
-                    state["hidden"] = True
+                    state["hidden"] = bool(cfg["hide"])
                     state["status"] = SKIP_MSG
             elif strong and cfg["hide"]:
                 with state_lock:
@@ -1233,7 +1228,7 @@ def sanitize_settings(s):
             s[key] = DEFAULTS[key]
     if s.get("align") not in ("left", "center"):
         s["align"] = DEFAULTS["align"]
-    s["hide_on_change"] = bool(s.get("hide_on_change", True))
+    s["dim_on_skip"] = bool(s.get("dim_on_skip", False))
     s["skip_assist"] = bool(s.get("skip_assist", True))
     if s.get("source") not in ("auto", "spotify", "audio"):
         s["source"] = "auto"
@@ -1295,7 +1290,7 @@ class Overlay(QtWidgets.QWidget):
         self.demo = demo
         self.s = load_settings()
         cfg["interval"] = float(self.s["interval"])
-        cfg["hide"] = bool(self.s["hide_on_change"])
+        cfg["hide"] = bool(self.s["dim_on_skip"])
         cfg["skip_assist"] = bool(self.s["skip_assist"])
         cfg["source"] = self.s["source"]
         SP.client_id = self.s["spotify_client_id"]
@@ -1357,7 +1352,7 @@ class Overlay(QtWidgets.QWidget):
         self.s[key] = value
         if key == "interval":
             cfg["interval"] = float(value)
-        elif key == "hide_on_change":
+        elif key == "dim_on_skip":
             cfg["hide"] = bool(value)
         elif key == "skip_assist":
             cfg["skip_assist"] = bool(value)
@@ -2002,9 +1997,9 @@ class SettingsDialog(QtWidgets.QDialog):
         self.box.addLayout(arow)
 
         self.heading("Song changes")
-        self.hide_cb = QtWidgets.QCheckBox("Dim lyrics straight away when a skip is suspected")
-        self.hide_cb.setChecked(bool(S["hide_on_change"]))
-        self.hide_cb.toggled.connect(lambda on: ov.apply_setting("hide_on_change", bool(on)))
+        self.hide_cb = QtWidgets.QCheckBox("Dim the lyrics when I press N (off = lyrics never change shade)")
+        self.hide_cb.setChecked(bool(S["dim_on_skip"]))
+        self.hide_cb.toggled.connect(lambda on: ov.apply_setting("dim_on_skip", bool(on)))
         self.box.addWidget(self.hide_cb)
         self.snd_cb = QtWidgets.QCheckBox("Notice skips from sudden sound changes (recommended)")
         self.snd_cb.setChecked(bool(S["skip_assist"]))
@@ -2132,7 +2127,7 @@ class SettingsDialog(QtWidgets.QDialog):
             self.ov.apply_setting(key, DEFAULTS[key])
         self.refresh_swatches()
         self.align_btns[DEFAULTS["align"]].setChecked(True)
-        self.hide_cb.setChecked(bool(DEFAULTS["hide_on_change"]))
+        self.hide_cb.setChecked(bool(DEFAULTS["dim_on_skip"]))
         self.snd_cb.setChecked(bool(DEFAULTS["skip_assist"]))
 
     def closeEvent(self, e):
