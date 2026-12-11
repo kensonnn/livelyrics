@@ -1,0 +1,14 @@
+# never commit these
+__pycache__/
+*.pyc
+.env
+.env.*
+*.key
+*.pem
+spotify.json
+settings.json
+log.txt
+repo.txt.bak
+build/
+dist/
+*.spec
