@@ -1,6 +1,7 @@
 @echo off
 REM Builds LiveLyrics. Run this from the folder containing livelyrics.py.
-REM Needs Python 3.11 or 3.12 (python.org) and ffmpeg on PATH.
+REM Needs Python 3.11 or 3.12 (python.org). No ffmpeg needed.
+REM (Most people should use the installer from the Releases page instead of building.)
 
 python -m pip install --upgrade pip
 python -m pip install sounddevice numpy requests PySide6-Essentials pyinstaller
@@ -19,7 +20,7 @@ python -m PyInstaller --noconfirm --clean --onedir --noconsole --name LiveLyrics
   --hidden-import PySide6.QtCore --hidden-import PySide6.QtGui --hidden-import PySide6.QtWidgets ^
   --collect-all PySide6 ^
   --collect-all shazamio --collect-all shazamio_core ^
-  --collect-all pydub --collect-all _sounddevice_data ^
+  --collect-all _sounddevice_data ^
   --exclude-module tkinter ^
   launcher.py
 if errorlevel 1 goto fail

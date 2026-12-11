@@ -104,5 +104,13 @@ def load_module():
 
 
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:        # used by the installer build: proves every package got bundled
+        try:
+            import PySide6.QtWidgets, shazamio, shazamio_core, sounddevice, numpy, requests  # noqa
+            assert callable(load_module().main)
+            sys.exit(0)
+        except Exception as e:
+            log(f"selftest failed: {e!r}")
+            sys.exit(1)
     check_for_update()
     load_module().main()

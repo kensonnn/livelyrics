@@ -57,7 +57,7 @@ UA = {"User-Agent": "LiveLyrics/2.0 (personal desktop overlay)"}
 
 SETTINGS_PATH = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")), "LiveLyrics", "settings.json")
-APP_VERSION = 13   # bumped on every release; the launcher compares this to decide whether to update
+APP_VERSION = 14   # bumped on every release; the launcher compares this to decide whether to update
 
 DEFAULTS = {"w": 400, "h": 620, "x": None, "y": 60, "font": 20,
             "text_alpha": 1.0,    # lyrics opacity
@@ -2279,8 +2279,6 @@ def main():
     if demo:
         demo_state()
     else:
-        if not shutil.which("ffmpeg"):
-            state["status"] = "ffmpeg not found - install it and restart"
         try:
             mic = Mic()
             mic.start()

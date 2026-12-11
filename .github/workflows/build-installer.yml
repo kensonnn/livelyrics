@@ -1,0 +1,67 @@
+name: Build installer
+
+# Click "Run workflow" on the Actions tab (or push a tag like v1) to build LiveLyrics-Setup.exe.
+# The finished installer appears under Releases. You rarely need this: installed apps update
+# themselves from livelyrics.py. Rebuild only when a new Python package is needed.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install sounddevice numpy requests PySide6-Essentials pyinstaller
+          python -m pip install --upgrade shazamio
+
+      - name: Check the packages import
+        run: python -c "import PySide6, shazamio, shazamio_core, sounddevice, numpy, requests; print('All packages found')"
+
+      - name: Build the app
+        shell: cmd
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --noconsole --name LiveLyrics --icon livelyrics.ico --hidden-import livelyrics --hidden-import PySide6.QtCore --hidden-import PySide6.QtGui --hidden-import PySide6.QtWidgets --collect-all PySide6 --collect-all shazamio --collect-all shazamio_core --collect-all _sounddevice_data --exclude-module tkinter launcher.py
+          copy /y repo.txt dist\LiveLyrics\repo.txt
+
+      - name: Self-test the built app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\LiveLyrics\LiveLyrics.exe" -ArgumentList "--selftest" -Wait -PassThru
+          Write-Host "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "The built app is missing something (see %APPDATA%\LiveLyrics\log.txt)" }
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $n = (Select-String -Path livelyrics.py -Pattern '^APP_VERSION\s*=\s*(\d+)').Matches[0].Groups[1].Value
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=1.$n" installer.iss
+          if (-not (Test-Path installer_out\LiveLyrics-Setup.exe)) { throw "installer was not created" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveLyrics-Setup
+          path: installer_out/LiveLyrics-Setup.exe
+
+      - name: Publish to Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "installer-${{ github.run_number }}" }
+          gh release create $tag installer_out/LiveLyrics-Setup.exe --title "LiveLyrics installer ($tag)" --notes "Download LiveLyrics-Setup.exe and run it. No Python or ffmpeg needed. Windows may show a SmartScreen warning because the installer is not code-signed: choose More info, then Run anyway." --latest
